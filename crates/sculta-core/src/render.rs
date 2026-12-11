@@ -931,16 +931,25 @@ fn render_framebuffer(
         return Err("cannot render empty mesh".into());
     }
 
-    // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
+    // Pre-extract indexed triangles with compact f32 normals & base colors (92 B vs 160 B/tri).
+    const TRI_SMOOTH: u8 = 1;
+    const TRI_DOUBLE_SIDED: u8 = 2;
     struct RenderTri {
-        verts: [usize; 3],
-        face_n: Vec3,
-        corner_n: [Vec3; 3],
-        is_smooth: bool,
+        verts: [u32; 3],
+        face_n: [f32; 3],
+        corner_n: [[f32; 3]; 3],
         base: [f32; 3],
         emissive: [f32; 3],
         alpha: f32,
-        double_sided: bool,
+        flags: u8,
+    }
+    #[inline]
+    fn vec3_f32(v: Vec3) -> [f32; 3] {
+        [v.x as f32, v.y as f32, v.z as f32]
+    }
+    #[inline]
+    fn dot3_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     }
 
     let corner_normals = if mesh.smooth_angle_deg.is_some() {
@@ -951,7 +960,6 @@ fn render_framebuffer(
 
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut face_translucent: Vec<bool> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
@@ -993,7 +1001,6 @@ fn render_framebuffer(
             }
         }
         let is_trans = alpha < 0.995;
-        face_translucent.push(is_trans);
         let nv_f = f.verts.len();
         if !is_trans {
             for i in 0..nv_f {
@@ -1008,6 +1015,8 @@ fn render_framebuffer(
         if n.len_sq() <= 1e-18 {
             continue;
         }
+        let fn_f32 = vec3_f32(n);
+        let ds_flag = if double_sided { TRI_DOUBLE_SIDED } else { 0 };
         if let Some((ref all_cn, ref cn_offs)) = corner_normals {
             let cn = &all_cn[cn_offs[fi]..cn_offs[fi + 1]];
             for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
@@ -1018,38 +1027,36 @@ fn render_framebuffer(
                     || (n0 - n2).len_sq() > 1e-6
                     || (n0 - n).len_sq() > 1e-6;
                 tris.push(RenderTri {
-                    verts: [f.verts[ca], f.verts[cb], f.verts[cc]],
-                    face_n: n,
-                    corner_n: [n0, n1, n2],
-                    is_smooth,
+                    verts: [f.verts[ca] as u32, f.verts[cb] as u32, f.verts[cc] as u32],
+                    face_n: fn_f32,
+                    corner_n: [vec3_f32(n0), vec3_f32(n1), vec3_f32(n2)],
                     base: base_rgb,
                     emissive: emissive_rgb,
                     alpha,
-                    double_sided,
+                    flags: ds_flag | if is_smooth { TRI_SMOOTH } else { 0 },
                 });
             }
         } else {
             for tri in mesh.triangulate_face(fi) {
                 tris.push(RenderTri {
-                    verts: tri,
-                    face_n: n,
-                    corner_n: [n, n, n],
-                    is_smooth: false,
+                    verts: [tri[0] as u32, tri[1] as u32, tri[2] as u32],
+                    face_n: fn_f32,
+                    corner_n: [fn_f32, fn_f32, fn_f32],
                     base: base_rgb,
                     emissive: emissive_rgb,
                     alpha,
-                    double_sided,
+                    flags: ds_flag,
                 });
             }
         }
     }
-    let _ = &face_translucent;
+    drop(corner_normals);
 
     // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
     let edge_angle_deg = mesh.smooth_angle_deg.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
     let cos_thresh = edge_angle_deg.to_radians().cos();
-    let mut feature_edges: Vec<(usize, usize)> = Vec::new();
+    let mut feature_edges: Vec<(u32, u32)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
         let key = edge_runs[ei].0;
@@ -1065,10 +1072,12 @@ fn render_framebuffer(
             n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
         };
         if is_sharp {
-            feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
+            feature_edges.push(((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32));
         }
         ei = ej;
     }
+    drop(edge_runs);
+    drop(face_normals);
 
     // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
     let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
@@ -1116,36 +1125,39 @@ fn render_framebuffer(
                     ((cy + half_v).ceil() as i32 + 2).min(vp.3),
                 )
             };
-            let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-            let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+            let key_dir = vec3_f32((cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized());
+            let fill_dir = vec3_f32((-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized());
+            let cam_fwd = vec3_f32(cam.fwd);
 
             let mut translucent_indices: Vec<(f32, usize, bool)> = Vec::new();
             for (ti, t) in tris.iter().enumerate() {
                 // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
                 let view_dir = match frame {
-                    Some(f) if f.perspective => (mesh.verts[t.verts[0]] - f.eye).normalized(),
-                    _ => cam.fwd,
+                    Some(f) if f.perspective => {
+                        vec3_f32((mesh.verts[t.verts[0] as usize] - f.eye).normalized())
+                    }
+                    _ => cam_fwd,
                 };
-                let back_facing = t.face_n.dot(view_dir) > 0.05;
-                if back_facing && !t.double_sided {
+                let back_facing = dot3_f32(t.face_n, view_dir) > 0.05;
+                if back_facing && (t.flags & TRI_DOUBLE_SIDED) == 0 {
                     continue;
                 }
-                let p0 = proj_verts[t.verts[0]];
-                let p1 = proj_verts[t.verts[1]];
-                let p2 = proj_verts[t.verts[2]];
+                let p0 = proj_verts[t.verts[0] as usize];
+                let p1 = proj_verts[t.verts[1] as usize];
+                let p2 = proj_verts[t.verts[2] as usize];
                 if t.alpha < 0.995 {
                     let avg_z = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
                     translucent_indices.push((avg_z, ti, back_facing));
                     continue;
                 }
-                let flip = if back_facing { -1.0 } else { 1.0 };
-                if t.is_smooth {
-                    let shade = |nv: Vec3| -> [f32; 3] {
-                        let nv = nv * flip;
-                        let ndotk = nv.dot(key_dir).max(0.0);
-                        let ndotf = nv.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * nv.z;
-                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                let flip = if back_facing { -1.0f32 } else { 1.0f32 };
+                if (t.flags & TRI_SMOOTH) != 0 {
+                    let shade = |nv: [f32; 3]| -> [f32; 3] {
+                        let nv = [nv[0] * flip, nv[1] * flip, nv[2] * flip];
+                        let ndotk = dot3_f32(nv, key_dir).max(0.0);
+                        let ndotf = dot3_f32(nv, fill_dir).max(0.0);
+                        let hemi = 0.5 + 0.5 * nv[2];
+                        let lum = 0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf;
                         [
                             ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
                             ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
@@ -1162,11 +1174,11 @@ fn render_framebuffer(
                         *vp,
                     );
                 } else {
-                    let n = t.face_n * flip;
-                    let ndotk = n.dot(key_dir).abs();
-                    let ndotf = n.dot(fill_dir).max(0.0);
-                    let hemi = 0.5 + 0.5 * n.z;
-                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                    let n = [t.face_n[0] * flip, t.face_n[1] * flip, t.face_n[2] * flip];
+                    let ndotk = dot3_f32(n, key_dir).abs();
+                    let ndotf = dot3_f32(n, fill_dir).max(0.0);
+                    let hemi = 0.5 + 0.5 * n[2];
+                    let lum = 0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf;
                     let col = [
                         ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
                         ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
@@ -1178,7 +1190,7 @@ fn render_framebuffer(
 
             // Crisp dark feature edges on opaque geometry
             for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
+                fb.draw_line_z(proj_verts[a as usize], proj_verts[b as usize], [32, 42, 58], *vp);
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
@@ -1191,23 +1203,23 @@ fn render_framebuffer(
                 });
                 for &(_, ti, back_facing) in &translucent_indices {
                     let t = &tris[ti];
-                    let flip = if back_facing { -1.0 } else { 1.0 };
-                    let p0 = proj_verts[t.verts[0]];
-                    let p1 = proj_verts[t.verts[1]];
-                    let p2 = proj_verts[t.verts[2]];
-                    let shade = |nv: Vec3| -> [f32; 3] {
-                        let nv = nv * flip;
-                        let ndotk = nv.dot(key_dir).max(0.0);
-                        let ndotf = nv.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * nv.z;
-                        let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
+                    let flip = if back_facing { -1.0f32 } else { 1.0f32 };
+                    let p0 = proj_verts[t.verts[0] as usize];
+                    let p1 = proj_verts[t.verts[1] as usize];
+                    let p2 = proj_verts[t.verts[2] as usize];
+                    let shade = |nv: [f32; 3]| -> [f32; 3] {
+                        let nv = [nv[0] * flip, nv[1] * flip, nv[2] * flip];
+                        let ndotk = dot3_f32(nv, key_dir).max(0.0);
+                        let ndotf = dot3_f32(nv, fill_dir).max(0.0);
+                        let hemi = 0.5 + 0.5 * nv[2];
+                        let lum = 0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf;
                         [
                             ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
                             ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
                             ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
-                    let (c0, c1, c2) = if t.is_smooth {
+                    let (c0, c1, c2) = if (t.flags & TRI_SMOOTH) != 0 {
                         (shade(t.corner_n[0]), shade(t.corner_n[1]), shade(t.corner_n[2]))
                     } else {
                         let c = shade(t.face_n);
