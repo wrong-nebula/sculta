@@ -344,6 +344,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
         if scene.max_statements > 0 && stmts > scene.max_statements {
             return Err(format!("script exceeds maximum statement limit ({})", scene.max_statements));
         }
+        scene.check_eval_deadline().map_err(|e| format!("line {line}: {e}"))?;
         // Normalize commas around '@' while keeping `r,z` pairs intact
         let normalized = stripped.replace(" ,", ",").replace(", ", " , ");
         let tokens: Vec<&str> = normalized.split_whitespace().collect();
