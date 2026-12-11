@@ -146,8 +146,8 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | PBR scalar/color factors (`name`, `baseColorFactor`, `metallicFactor`, `roughnessFactor`, `emissiveFactor`, `doubleSided`, `KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`) | Yes | Yes | Linear ↔ display sRGB conversion; `alpha < 1` exports `alphaMode: "BLEND"`. |
 | Image textures (`baseColorTexture`, normal/roughness/metallic/AO maps, `images`, `samplers`) | Dropped | Not exported | Core Sculta exports solid PBR factors only. |
 | UV coordinates (`TEXCOORD_0`) | Dropped | Generated fresh only after `unwrap()` | Imported UVs are not kept; run `\| unwrap(...)` to generate new LSCM UVs on export. |
-| Normals (`NORMAL`) & tangents (`TANGENT`) | Dropped | Recomputed on export | Export writes flat face normals by default, or angle-weighted smooth normals after `\| smooth(...)`; tangents are not written. |
-| Vertex colors (`COLOR_0`) | Dropped | Not exported | Per-vertex color attributes are not stored in core `PolyMesh`. |
+| Normals (`NORMAL`) & tangents (`TANGENT`) | Dropped | Recomputed on export | Normals are angle-weighted and smooth across edges under 35 degrees, so curved surfaces shade smooth and sharper edges stay hard; `\| smooth(angle)` or `\| flat()` changes one part, a bare `smooth(...)` or `flat()` every part. `TANGENT` is written after `\| unwrap(...)` or `\| tangents(...)`. |
+| Vertex colors (`COLOR_0`) | Yes | Yes, for parts that have them | `\| vcolor(...)` paints per-corner colors. Moves, rotations, scaling, `smooth()` and `mirror(x, union=false)` keep them; `decimate()` drops them, and so does a boolean, the default `mirror(x)` included, when the bounding boxes of its two parts overlap. |
 | Skeletons, skin weights (`JOINTS_0`/`WEIGHTS_0`), morph targets, animations, cameras & lights | Dropped | Not exported | Handled downstream in Blender or dedicated companion tools. |
 
 Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
