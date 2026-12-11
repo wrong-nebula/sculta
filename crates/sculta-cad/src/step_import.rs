@@ -14,6 +14,7 @@
 use crate::nurbs::{NurbsSurface, NurbsTessOptions};
 use crate::{CadError, Result};
 use sculta_core::analytic::{AnalyticSurface, SurfaceRef};
+use sculta_core::invariants::MeshInvariants;
 use sculta_core::math::Vec3;
 use sculta_core::mesh::Material;
 use sculta_core::{PolyMesh, Scene, Unit};
@@ -65,6 +66,42 @@ pub struct StepDocumentSummary {
 pub struct StepImportedScene {
     pub summary: StepDocumentSummary,
     pub scene: Scene,
+    /// Faces of `MANIFOLD_SOLID_BREP` shells that produced no geometry, counted by surface kind
+    /// (e.g. `SURFACE_OF_LINEAR_EXTRUSION`). Non-empty means the import is incomplete.
+    pub skipped_faces: BTreeMap<String, usize>,
+    /// Parts imported from a `MANIFOLD_SOLID_BREP` whose mesh is not a closed manifold solid.
+    pub open_parts: Vec<String>,
+}
+
+impl StepImportedScene {
+    /// `true` when no face was skipped and every imported solid is a closed manifold.
+    pub fn is_watertight(&self) -> bool {
+        self.skipped_faces.is_empty() && self.open_parts.is_empty()
+    }
+
+    /// One-line description of skipped faces and open parts, `None` for a complete import.
+    pub fn defect_summary(&self) -> Option<String> {
+        let mut notes = Vec::new();
+        if !self.skipped_faces.is_empty() {
+            let kinds: Vec<String> = self
+                .skipped_faces
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            notes.push(format!(
+                "{} face(s) not tessellated ({})",
+                self.skipped_faces.values().sum::<usize>(),
+                kinds.join(", ")
+            ));
+        }
+        if !self.open_parts.is_empty() {
+            notes.push(format!(
+                "non-watertight part(s): {}",
+                self.open_parts.join(", ")
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
 }
 
 type ParsedAdvancedFace = (Vec<(usize, bool)>, usize, bool);
@@ -99,8 +136,15 @@ pub fn import_step_bytes(bytes: &[u8]) -> Result<StepImportedScene> {
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
     let doc = ParsedStep::parse(text)?;
     let summary = doc.summarize();
-    let scene = doc.build_scene()?;
-    Ok(StepImportedScene { summary, scene })
+    let mut skipped_faces = BTreeMap::new();
+    let mut open_parts = Vec::new();
+    let scene = doc.build_scene(&mut skipped_faces, &mut open_parts)?;
+    Ok(StepImportedScene {
+        summary,
+        scene,
+        skipped_faces,
+        open_parts,
+    })
 }
 
 struct ParsedStep {
@@ -319,7 +363,11 @@ impl ParsedStep {
         }
     }
 
-    fn build_scene(&self) -> Result<Scene> {
+    fn build_scene(
+        &self,
+        skipped_faces: &mut BTreeMap<String, usize>,
+        open_parts: &mut Vec<String>,
+    ) -> Result<Scene> {
         let item_colors = self.extract_item_colors();
         let mut scene = Scene::new();
         scene.strict_manifold = false;
@@ -342,8 +390,11 @@ impl ParsedStep {
             let Some(shell_id) = parts.get(1).and_then(|s| parse_ref(s)) else {
                 continue;
             };
-            let mesh = self.tessellate_solid(msb_id, shell_id, &item_colors)?;
+            let mesh = self.tessellate_solid(msb_id, shell_id, &item_colors, skipped_faces)?;
             if !mesh.faces.is_empty() {
+                if !MeshInvariants::compute(&mesh).is_valid_solid() {
+                    open_parts.push(name.clone());
+                }
                 scene.set_part(&name, mesh)?;
                 added += 1;
             }
@@ -376,6 +427,7 @@ impl ParsedStep {
         msb_id: usize,
         shell_id: usize,
         item_colors: &HashMap<usize, StepColor>,
+        skipped_faces: &mut BTreeMap<String, usize>,
     ) -> Result<PolyMesh> {
         let mut mesh = PolyMesh::new();
         let mut mat_cache: HashMap<String, u16> = HashMap::new();
@@ -412,8 +464,14 @@ impl ParsedStep {
         let face_ids = self.shell_faces(shell_id);
         for (fi_idx, &fid) in face_ids.iter().enumerate() {
             let Some((bounds, surf_id, same_sense)) = self.parse_advanced_face(fid) else {
+                let kind = self
+                    .entities
+                    .get(&fid)
+                    .map_or("Unknown", |e| e.kind.as_str());
+                *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
                 continue;
             };
+            let faces_before = mesh.faces.len();
             let mat_id = get_mat(&mut mesh, item_colors.get(&fid).or(solid_color));
             let op_id = (fi_idx as u32) + 1;
 
@@ -506,6 +564,11 @@ impl ParsedStep {
                     let idx = mesh.add_face(verts, op_id, Some("nurbs"));
                     mesh.faces[idx].mat_id = mat_id;
                 }
+            }
+            if mesh.faces.len() == faces_before {
+                *skipped_faces
+                    .entry(self.surface_kind_name(surf_id))
+                    .or_insert(0) += 1;
             }
         }
 

@@ -295,6 +295,9 @@ fn tool_import_step(args: &Value, roots: &[PathBuf]) -> std::result::Result<Valu
     Ok(json!({
         "summary": imported.summary,
         "parts": parts,
+        "watertight": imported.is_watertight(),
+        "skipped_faces": imported.skipped_faces,
+        "open_parts": imported.open_parts,
         "exported": exported
     }))
 }
