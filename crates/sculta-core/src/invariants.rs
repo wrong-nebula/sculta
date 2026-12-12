@@ -765,7 +765,9 @@ pub(crate) fn lint_part(
     } else {
         inv.components
     };
-    if bodies > 1 && !is_pure_text {
+    // `at=[...]` places several copies in one part on purpose; that is a body count, not a defect.
+    let is_pure_instanced = inv.faces > 0 && inv.tags.get("instanced").copied() == Some(inv.faces);
+    if bodies > 1 && !is_pure_text && !is_pure_instanced {
         out.push(LintFinding {
             severity: LintSeverity::Warn,
             code: "FLOATING_SHELL".into(),

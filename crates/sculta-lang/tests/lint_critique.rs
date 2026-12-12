@@ -321,6 +321,21 @@ fn dag_provenance_profiles_and_text3d_zero_false_positives() {
         .iter()
         .any(|f| f.code == "FLOATING_SHELL"));
 
+    // `at=[...]` places intentional bodies in one part: no FLOATING_SHELL, while an
+    // explicit `| add()` of a disjoint copy still reports it.
+    let s_at = eval_clean_scene("units(\"mm\")\np = cyl(0.3, 0.32, at=[[0,0,0],[3,0,0],[6,0,0]])");
+    assert!(!s_at
+        .lint(LintOptions::default())
+        .findings
+        .iter()
+        .any(|f| f.code == "FLOATING_SHELL"));
+    let s_add = eval_clean_scene("units(\"mm\")\np = cyl(0.3, 0.32) | add(cyl(0.3, 0.32, at=(3,0,0)))");
+    assert!(s_add
+        .lint(LintOptions::default())
+        .findings
+        .iter()
+        .any(|f| f.code == "FLOATING_SHELL"));
+
     // Flat PCB/card clean under General, thin card guarded under Print
     let s_pcb = eval_clean_scene("units(\"mm\")\npcb = box(100, 80, 1.6)");
     assert!(s_pcb.lint(LintOptions::default()).clean);
