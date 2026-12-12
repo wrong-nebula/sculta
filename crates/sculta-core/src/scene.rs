@@ -2339,6 +2339,14 @@ impl Scene {
             .collect();
         let total_parts = active_parts.len();
         let total_objs = total_parts + self.instances.len();
+        if total_objs == 0 {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "EMPTY_SCENE".into(),
+                part: "scene".into(),
+                message: "no parts or instances to check".into(),
+            });
+        }
         for &(name, entry) in &active_parts {
             lint_part(name, &entry.inv, || entry.sealed_cavities(), total_objs, opts, &mut findings);
             if entry.inv.is_valid_solid() {
