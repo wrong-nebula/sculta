@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/in
 irm https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.ps1 | iex
 ```
 
-**From source**, with Rust 1.82 or newer: `cargo build --release`.
+**From source**, with Rust 1.82 or newer: `cargo build --release`. Try the native CLI with `./target/release/sculta eval --strict --out flange.glb examples/flange.sculta`.
 
 > [!WARNING]
 > Only download Sculta from [GitHub Releases](https://github.com/wrong-nebula/sculta/releases), [npm](https://www.npmjs.com/package/sculta-3d) or this repository. Other sites, such as `sculta.cc`, are not ours. See [`SECURITY.md`](SECURITY.md).
